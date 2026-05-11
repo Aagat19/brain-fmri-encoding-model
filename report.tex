@@ -1,0 +1,161 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{float}
+
+\graphicspath{{../outputs/}}
+
+\definecolor{accentblue}{RGB}{31, 78, 121}
+\definecolor{darkgray}{RGB}{80,80,80}
+
+\titleformat{\section}{\large\bfseries\color{accentblue}}{{\thesection}}{1em}{}[\titlerule]
+\titleformat{\subsection}{\normalsize\bfseries\color{darkgray}}{{\thesubsection}}{1em}{}
+
+\hypersetup{colorlinks=true, linkcolor=accentblue, citecolor=accentblue, urlcolor=accentblue}
+
+\begin{document}
+
+\begin{center}
+  \vspace*{-1.5cm}
+  {\Large \textbf{Predicting Brain Responses to Natural Scenes}} \\[0.4em]
+  {\large Encoding Model Assignment --- fMRI Brain Imaging Data}
+\end{center}
+\vspace{0.5em}
+
+\begin{abstract}
+\noindent
+This report presents an encoding model that predicts human fMRI cortical responses from natural images, using the brain imaging dataset (8 subjects, Natural Scenes Dataset). The official metric is mean noise-normalised squared correlation: $\text{Score} = \overline{R^2 / NC}$. The noise ceiling (NC) values are not available locally (held on the evaluation server), so we report raw $R^2$ on a 10\% validation split. Our baseline (frozen AlexNet + Ridge) gives 0.1411; our best model (frozen DINOv2 + Ridge) gives 0.1550, a 9.8\% relative improvement. We also tried a subject-conditioned MLP decoder, which scored 0.1352 due to overfitting. Test predictions for all 8 subjects were generated using the full training set.
+\end{abstract}
+
+\vspace{0.3em}\hrule\vspace{0.8em}
+
+%% ---------------------------------------------------------------
+\section{Introduction}
+
+An encoding model takes image pixels, extracts features through a vision model, and maps those features to fMRI brain activity. If the predicted activity closely matches the real fMRI, it means the vision model's internal features are aligned with how the brain actually processes that image.
+
+The dataset used here comes from the brain imaging project (Gifford et al., 2023), which provides fMRI responses of 8 subjects viewing natural images. For each subject, we need to predict activity at roughly 19,000 left hemisphere (LH) vertices and 20,500 right hemisphere (RH) vertices.
+
+The evaluation metric is:
+\[
+\text{Score} = \frac{1}{V} \sum_{v=1}^{V} \frac{R(G_v, P_v)^2}{NC_v}
+\]
+where $R$ is Pearson correlation between ground-truth ($G$) and predicted ($P$) fMRI across images, and $NC$ is the noise ceiling. The baseline (frozen AlexNet + Ridge) scores about 40 on the server. Since NC values are held server-side, we report raw $R^2$ locally. Both our baseline and proposed model are compared on the same local metric.
+
+%% ---------------------------------------------------------------
+\section{Data Preprocessing}
+
+\subsection{Image Pipeline}
+All images were resized to $224 \times 224$ and normalised with ImageNet statistics. This keeps inputs in the distribution that the pre-trained backbones expect.
+
+\subsection{Train/Validation Split}
+We split by image ID (not by row). Some images appear across multiple subjects, so splitting by row would leak information. We held out 10\% for validation, with a fixed seed.
+
+\subsection{Handling Vertex Differences Across Subjects}
+Most subjects have 19,004 LH vertices, but Subjects 6 and 8 have slightly fewer (e.g., 18,978). For our MLP decoder, this caused problems because PyTorch tensors need uniform dimensions. We fixed this by zero-padding smaller subjects to the global maximum and applying a binary mask during loss computation so those padded positions are ignored.
+
+\subsection{Horizontal Flip Augmentation (Did Not Work)}
+Since the visual cortex processes information contralaterally (left visual field $\to$ right hemisphere), a horizontal flip means the LH and RH fMRI targets should also be swapped. But LH has $\sim$19,000 vertices and RH has $\sim$20,500 --- they are different sizes, so the targets cannot be swapped directly. We had to disable this augmentation, which removed a useful regularisation from the MLP training.
+
+\subsection{Loss Weighting by Noise Ceiling}
+For the MLP, we weighted the MSE loss by per-vertex noise ceiling values (where available). Vertices with low NC are dominated by scanner noise, so down-weighting them helps the model focus on vertices with reliable signal.
+
+%% ---------------------------------------------------------------
+\section{Architecture}
+
+\subsection{Feature Extraction}
+We compared two frozen backbones:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{AlexNet}: Supervised CNN trained on ImageNet. We extract 9,216 features from the last conv layer.
+    \item \textbf{DINOv2 (ViT-B/14)}: Self-supervised Vision Transformer from Meta. Unlike AlexNet, DINOv2 was not trained with class labels --- it learned image structure on its own. We take the CLS token + mean of patch tokens, giving a 1,536-dim feature vector. These features were cached to disk so we only run the backbone once.
+\end{itemize}
+
+The idea behind choosing DINOv2 is that supervised models like AlexNet are trained to collapse all information into a single class label. They throw away spatial details and background context. Self-supervised models preserve more of the original image structure, which should be closer to how the brain represents visual scenes.
+
+\subsection{Decoder 1: Subject-Conditioned MLP}
+A 3-layer network (1600 $\to$ 512 $\to$ 256, GELU, 30\% dropout) with a learned 64-dim subject embedding concatenated to the image features. This lets one model handle all 8 subjects.
+
+\subsection{Decoder 2: Ridge Regression}
+A simple L2-regularised linear mapping, fit independently per subject and hemisphere. The regularisation strength $\alpha = 60{,}000$ was chosen by testing $\alpha \in \{10^3, 10^4, 5 \times 10^4, 6 \times 10^4, 10^5\}$ and picking the one with the best validation score.
+
+%% ---------------------------------------------------------------
+\section{Results}
+
+\subsection{Main Comparison}
+
+\begin{table}[H]
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Model} & \textbf{LH} & \textbf{RH} & \textbf{Combined} \\
+\midrule
+AlexNet + Ridge (baseline) & 0.1384 & 0.1438 & 0.1411 \\
+DINOv2 + MLP & 0.1311 & 0.1394 & 0.1352 \\
+\textbf{DINOv2 + Ridge} & \textbf{0.1506} & \textbf{0.1594} & \textbf{0.1550} \\
+\bottomrule
+\end{tabular}
+\caption{Validation scores (raw $R^2$, 10\% holdout). NC normalisation would scale these up --- for reference, the same AlexNet baseline scores $\sim$40 on the server.}
+\label{tab:main}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\linewidth]{model_comparison.png}
+\caption{Comparison of all three models. DINOv2 + Ridge gives the best result.}
+\label{fig:comparison}
+\end{figure}
+
+\subsection{Ablation: Does DINOv2 Actually Help?}
+To check whether the improvement comes from DINOv2 and not from some other factor, we held the decoder fixed (Ridge, same $\alpha$) and only changed the backbone. AlexNet + Ridge gave 0.1411; DINOv2 + Ridge gave 0.1550. This 9.8\% improvement confirms that the self-supervised features are genuinely better for brain prediction.
+
+\subsection{Per-Subject Breakdown}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\linewidth]{per_subject_scores_ridge.png}
+\caption{Per-subject results using DINOv2 + Ridge. Subject 5 is the easiest to predict; Subject 8 is the hardest.}
+\label{fig:subjects}
+\end{figure}
+
+Scores range from 0.098 (Subject 8) to 0.245 (Subject 5). The right hemisphere is consistently easier to predict than the left, which makes sense because the right hemisphere is more involved in spatial and scene-level processing.
+
+\subsection{Per-ROI Breakdown}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\linewidth]{per_roi_scores.png}
+\caption{Per-ROI scores for Subject 1 (DINOv2 + Ridge). Scene and object areas are predicted best; early visual areas are weaker.}
+\label{fig:roi}
+\end{figure}
+
+Place-selective and body-selective regions show the highest prediction accuracy. Early retinotopic areas (V1, V2, V3) are harder to predict. This makes sense --- our features come from the last DINOv2 layer which captures high-level meaning, not the low-level edge orientations that V1 cares about.
+
+%% ---------------------------------------------------------------
+\section{Failure Cases}
+
+\textbf{1. The MLP underperformed Ridge.} This was surprising. The MLP is more powerful in theory, but with only $\sim$9,000 training images and $\sim$40,000 output vertices per subject, it overfits badly. Ridge Regression is constrained by its L2 penalty and physically cannot overfit in the same way. On top of that, we could not use horizontal flip augmentation (because of the vertex dimension mismatch), so the MLP had even less regularisation.
+
+\textbf{2. Weak prediction in early visual cortex.} V1/V2/V3 process fine-grained pixel-level features (edges, orientations). Our DINOv2 features are from the deepest layer, which has moved past those details to represent objects and scenes. Extracting features from intermediate layers might help here, but we did not explore that.
+
+\textbf{3. Subject 8 scored very low.} At 0.098, Subject 8 is roughly half the average. Since the same model architecture and preprocessing is used for everyone, the issue is likely in the raw data quality --- more head motion, lower SNR in the scanner, etc.
+
+%% ---------------------------------------------------------------
+\section{Conclusion}
+
+We built an encoding model that improves on the AlexNet baseline by replacing the feature extractor with DINOv2, a self-supervised Vision Transformer. The key takeaway is that in this setting (few training samples, very high-dimensional output), a strong feature extractor paired with a simple Ridge decoder works better than a more flexible neural network. Test predictions for all 8 subjects have been generated by training on 100\% of the training data.
+
+\vspace{1em}
+\noindent\textbf{Reference:} Gifford, A.T. et al. (2023). Predicting brain responses to natural scenes. \textit{arXiv:2301.03198}.
+
+\end{document}
